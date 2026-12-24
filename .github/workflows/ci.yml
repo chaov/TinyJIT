@@ -1,0 +1,94 @@
+name: Linux
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  cmake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        jit: ['ON', 'OFF']
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQJS_ENABLE_JIT=${{ matrix.jit }}
+          cmake --build build -j2
+      - name: QuickJS tests
+        run: |
+          build/api-test
+          build/run-test262 -c tests/tests.conf
+      - name: TinyJIT tests and examples
+        if: matrix.jit == 'ON'
+        run: |
+          ctest --test-dir build --no-tests=error --output-on-failure
+          cmake --install build --prefix "$RUNNER_TEMP/qjs"
+          "$CC" -I "$RUNNER_TEMP/qjs/include" examples/tinyjit.c "$RUNNER_TEMP/qjs/lib/libqjs.a" -lm -ldl -pthread -o build/embed
+          build/embed | grep -E '^sum=49995000 iterations=[1-9][0-9]*$'
+          python3 benchmarks/tinyjit/compare.py build/qjs --rounds 1
+
+  meson:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install Meson and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build
+      - name: Build and test the interpreter
+        run: |
+          meson setup build/off -Djit=false
+          meson compile -C build/off -j2
+          meson test -C build/off --print-errorlogs
+      - name: Build and test TinyJIT
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://codeload.github.com/zherczeg/sljit/tar.gz/901c3dc5d3d8c3636d445b8e787d4a2115f981a0 -o sljit.tar.gz
+          echo 'e9a44c124d209de45adf98ef9bfb274278093b0cd1e1571129e574be17a11362  sljit.tar.gz' | sha256sum -c -
+          mkdir sljit
+          tar -xzf sljit.tar.gz -C sljit --strip-components=1
+          cd "$GITHUB_WORKSPACE"
+          meson setup build/on -Djit=true -Dsljit_dir="$RUNNER_TEMP/sljit"
+          meson compile -C build/on -j2
+          meson test -C build/on --print-errorlogs
+
+  preview:
+    if: github.event_name == 'push' && github.repository == 'chaov/TinyJIT' && github.ref == 'refs/tags/v0.1.0'
+    needs: [cmake, meson]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish developer preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "TinyJIT $GITHUB_REF_NAME" --notes-file - <<'NOTES'
+          TinyJIT 是 QuickJS-NG 的可选即时编译器，支持 Linux x86-64 和小端 AArch64。
+
+          - 热点函数和循环编译、循环运行时切换（OSR）与解释器状态恢复
+          - 类型化 SSA 优化、函数内联、数组和 TypedArray 访问优化
+          - 可配置的机器码缓存、编译预算和运行时统计
+
+          开发者预览版，适合嵌入评估。使用 CMake 的 `-DQJS_ENABLE_JIT=ON` 启用 TinyJIT。
+
+          [构建与使用](https://github.com/chaov/TinyJIT/blob/v0.1.0/.github/README.md) · [C 嵌入示例](https://github.com/chaov/TinyJIT/blob/v0.1.0/examples/tinyjit.c) · [微基准](https://github.com/chaov/TinyJIT/tree/v0.1.0/benchmarks/tinyjit)
+          NOTES
